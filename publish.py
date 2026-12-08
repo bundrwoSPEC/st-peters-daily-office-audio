@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import time
 
 REPO = 'bundrwoSPEC/st-peters-daily-office-audio'
 SERVICES = [('morning-prayer', 'Rite-I'), ('morning-prayer', 'Rite-II'),
@@ -80,13 +81,36 @@ def gh(*args):
     return subprocess.run(['gh', *args], check=True, capture_output=True, text=True).stdout
 
 
+def pages(endpoint):
+    """Return all items, including drafts when the token has write access."""
+    return [item for page in json.loads(gh('api', '--paginate', '--slurp', endpoint))
+            for item in page]
+
+
 def release(tag):
-    try:
-        return json.loads(gh('api', f'repos/{REPO}/releases/tags/{tag}'))
-    except subprocess.CalledProcessError as exc:
-        if 'HTTP 404' not in exc.stderr:
-            raise
+    # The tag endpoint is documented for published releases, not drafts.
+    matches = [r for r in pages(f'repos/{REPO}/releases?per_page=100')
+               if r['tag_name'] == tag]
+    require(len(matches) <= 1, f'{tag}: multiple matching releases; manual review required')
+    if not matches:
         return None
+    result = matches[0]
+    result['assets'] = pages(f"repos/{REPO}/releases/{result['id']}/assets?per_page=100")
+    return result
+
+
+def staged_release(tag):
+    for attempt in range(5):
+        staged = release(tag)
+        if staged and staged['draft'] and {a['name'] for a in staged['assets']} == expected_names():
+            return staged
+        if attempt < 4:
+            time.sleep(2 ** attempt)
+    names = {a['name'] for a in staged['assets']} if staged else set()
+    raise ValueError(f'{tag}: draft inventory mismatch; found={len(names)}; '
+                     f'missing={sorted(expected_names() - names)}; '
+                     f'unexpected={sorted(names - expected_names())}; '
+                     f'draft={staged["draft"] if staged else None}')
 
 
 def publish_date(folder, date):
@@ -103,14 +127,17 @@ def publish_date(folder, date):
            '--notes', 'Michael and Heart readings. BCP 1979; public-domain scripture text supplied by Gracelight. Synthetic speech generated with Kokoro. Prepared for St. Peter’s Episcopal Church, Brenham.', '--latest=false')
     # Only a draft may be replaced. A failed upload stays invisible to the player.
     gh('release', 'upload', tag, '--repo', REPO, *map(str, files), '--clobber')
-    staged = release(tag)
-    require(staged and staged['draft'] and {a['name'] for a in staged['assets']} == expected_names(),
-            f'{tag}: draft inventory mismatch')
+    staged = staged_release(tag)
     local = {p.name: p.stat().st_size for p in files}
     require(all(a['size'] == local[a['name']] and
                 a.get('digest') == 'sha256:' + hashlib.sha256((folder / a['name']).read_bytes()).hexdigest()
                 for a in staged['assets']), f'{tag}: uploaded size/checksum mismatch')
-    gh('release', 'edit', tag, '--repo', REPO, '--draft=false', '--latest=false')
+    gh('api', '--method', 'PATCH', f"repos/{REPO}/releases/{staged['id']}",
+       '-F', 'draft=false', '-f', 'make_latest=false')
+    published = release(tag)
+    require(published and not published['draft'] and
+            {a['name'] for a in published['assets']} == expected_names(),
+            f'{tag}: publication verification failed')
     print(f'{tag}: published 24 validated assets', flush=True)
 
 
